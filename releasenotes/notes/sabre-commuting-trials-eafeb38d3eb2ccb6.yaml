@@ -1,0 +1,35 @@
+---
+features_transpiler:
+  - |
+    :class:`.SabreSwap` and :class:`.SabreLayout` have a new keyword argument,
+    ``commuting_trials``, that enables commutation-aware routing trials.  When it is ``True``,
+    one in 32 of the routing trials may route the members of a group of mutually commuting gates
+    in any order, instead of only in the order they are written.  A group is a run of consecutive
+    gates on one qubit that all commute on that qubit, with at most 6 gates per qubit.  Whether
+    two gates commute is decided from their matrices, and only standard gates with numeric
+    parameters and unitary gates are checked; any other operation, such as a gate with unbound
+    parameters, is never reordered.  Gates are only reordered, never rewritten, and a circuit that
+    needs no swap keeps its order.  The routing trial with the fewest swaps is selected as usual.
+    Which trials are commutation-aware depends on their random seeds, so with fewer than about 32
+    routing trials, often none of them is, and the option then has no effect.
+
+    In :class:`.SabreLayout`, the forward-backward layout search does not use these trials, but
+    the routing that follows each layout trial does, and the layout trial whose routing needs the
+    fewest swaps is selected as usual, so the chosen layout can differ.  With
+    ``skip_routing=True``, that choice of layout is the only effect of the option.
+
+    The option is off by default, so routing is unchanged unless it is requested.  For example::
+
+      from qiskit import QuantumCircuit
+      from qiskit.transpiler import CouplingMap, PassManager
+      from qiskit.transpiler.passes import SabreSwap
+
+      # The three ZZ rotations commute, so they can be routed nearest first.
+      qc = QuantumCircuit(4)
+      qc.rzz(0.1, 0, 3)
+      qc.rzz(0.2, 0, 2)
+      qc.rzz(0.3, 0, 1)
+      qc.rxx(0.4, 0, 3)
+
+      routing = SabreSwap(CouplingMap.from_line(4), seed=0, trials=128, commuting_trials=True)
+      routed = PassManager(routing).run(qc)

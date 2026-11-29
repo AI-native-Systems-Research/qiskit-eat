@@ -71,7 +71,16 @@ class SabreSwap(TransformationPass):
     `arXiv:1809.02573 <https://arxiv.org/pdf/1809.02573.pdf>`_
     """
 
-    def __init__(self, coupling_map, heuristic="basic", seed=None, fake_run=False, trials=None):
+    def __init__(
+        self,
+        coupling_map,
+        heuristic="basic",
+        seed=None,
+        fake_run=False,
+        trials=None,
+        *,
+        commuting_trials=False,
+    ):
         r"""SabreSwap initializer.
 
         Args:
@@ -87,6 +96,19 @@ class SabreSwap(TransformationPass):
                 CPUs on the local system. For reproducible results it is recommended
                 that you set this explicitly, as the output will be deterministic for
                 a fixed number of trials.
+            commuting_trials (bool): If ``True``, enable commutation-aware routing trials. In one
+                in 32 of the routing trials, Sabre may then route the members of a group of
+                mutually commuting gates in any order, instead of only in the order they are
+                written. A group is a run of consecutive gates on one qubit that all commute on
+                that qubit, with at most 6 gates per qubit. Only standard gates with numeric
+                parameters and unitary gates are checked for commutation; any other operation,
+                such as a gate with unbound parameters, is never reordered. Gates are only
+                reordered, never rewritten, and a circuit that needs no swap keeps its order.
+                The trial with the fewest swaps is selected as usual. Which trials are
+                commutation-aware depends on their random seeds, so with fewer than about 32
+                ``trials``, often none of them is, and the option then has no effect. This is
+                off by default. If ``heuristic`` is a ``Heuristic`` object that already enables
+                these trials, they stay enabled.
 
         Raises:
             TranspilerError: If the specified heuristic is not valid.
@@ -157,6 +179,7 @@ class SabreSwap(TransformationPass):
         self.seed = seed
         self.trials = default_num_processes() if trials is None else trials
         self.fake_run = fake_run
+        self.commuting_trials = commuting_trials
 
     @functools.cached_property
     def dist_matrix(self):
@@ -228,6 +251,8 @@ class SabreSwap(TransformationPass):
             )
         else:
             raise TranspilerError(f"Heuristic {self.heuristic} not recognized.")
+        if self.commuting_trials:
+            heuristic = heuristic.with_commuting_trials()
         disjoint_utils.require_layout_isolated_to_component(dag, self.target)
 
         initial_layout = NLayout.generate_trivial_layout(num_dag_qubits)

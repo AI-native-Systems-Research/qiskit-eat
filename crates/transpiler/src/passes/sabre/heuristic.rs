@@ -192,6 +192,9 @@ pub struct Heuristic {
     pub decay: Option<DecayHeuristic>,
     pub best_epsilon: f64,
     pub attempt_limit: usize,
+    /// Whether some routing trials may route the members of a group of mutually commuting gates in
+    /// any order.  See [Heuristic::with_commuting_trials].
+    pub commuting_trials: bool,
 }
 
 #[pymethods]
@@ -215,14 +218,17 @@ impl Heuristic {
     ///         disabled entirely, Sabre will enter an infinite loop.
     ///     best_epsilon (float): the floating-point epsilon to use when comparing scores to find
     ///         the best value.
+    ///     commuting_trials (bool): whether some routing trials may route groups of commuting gates
+    ///         in any order, as set by :meth:`with_commuting_trials`.  Off by default.
     #[new]
-    #[pyo3(signature = (basic=None, lookahead=None, decay=None, attempt_limit=1000, best_epsilon=1e-10))]
+    #[pyo3(signature = (basic=None, lookahead=None, decay=None, attempt_limit=1000, best_epsilon=1e-10, commuting_trials=false))]
     pub fn new(
         basic: Option<BasicHeuristic>,
         lookahead: Option<LookaheadHeuristic>,
         decay: Option<DecayHeuristic>,
         attempt_limit: Option<usize>,
         best_epsilon: f64,
+        commuting_trials: bool,
     ) -> Self {
         Self {
             basic,
@@ -230,6 +236,7 @@ impl Heuristic {
             decay,
             best_epsilon,
             attempt_limit: attempt_limit.unwrap_or(usize::MAX),
+            commuting_trials,
         }
     }
 
@@ -240,6 +247,7 @@ impl Heuristic {
             self.decay,
             self.attempt_limit,
             self.best_epsilon,
+            self.commuting_trials,
         )
             .into_py_any(py)
     }
@@ -276,8 +284,27 @@ impl Heuristic {
         }
     }
 
+    /// Enable (or, with ``enabled=False``, disable) commutation-aware routing trials.  This is off
+    /// by default.
+    ///
+    /// When enabled, one in 32 of the routing trials may route the members of a group of mutually
+    /// commuting gates in any order, instead of only in the order they are written.  A group is a
+    /// run of consecutive gates on one qubit that all commute on it, of at most 6 gates per qubit.
+    /// Only standard gates with numeric parameters and unitary gates are checked for commutation;
+    /// any other operation is never reordered.  Gates are only reordered, never rewritten, and a
+    /// circuit that needs no swap keeps its order.  The usual comparison of swap counts chooses
+    /// between these trials and the others.  Which trials are commutation-aware depends on their
+    /// random seeds, so with fewer than about 32 trials, often none of them is.
+    #[pyo3(signature = (enabled=true))]
+    pub fn with_commuting_trials(&self, enabled: bool) -> Self {
+        Self {
+            commuting_trials: enabled,
+            ..self.clone()
+        }
+    }
+
     pub fn __repr__(&self, py: Python) -> PyResult<Py<PyAny>> {
-        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, attempt_limit={!r}, best_epsilon={!r})";
+        let fmt = "Heuristic(basic={!r}, lookahead={!r}, decay={!r}, attempt_limit={!r}, best_epsilon={!r}, commuting_trials={!r})";
         PyString::new(py, fmt)
             .call_method1(
                 "format",
@@ -287,6 +314,7 @@ impl Heuristic {
                     self.decay,
                     self.attempt_limit,
                     self.best_epsilon,
+                    self.commuting_trials,
                 ),
             )?
             .into_py_any(py)

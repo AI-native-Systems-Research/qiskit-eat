@@ -10,15 +10,18 @@
 // copyright notice, and modified files need to carry a notice indicating
 // that they have been altered from the originals.
 
+use std::sync::{Arc, OnceLock};
+
 use hashbrown::HashMap;
+use num_complex::Complex64;
 use pyo3::prelude::*;
 use rustworkx_core::petgraph::prelude::*;
 use thiserror::Error;
 
 use qiskit_circuit::dag_circuit::{DAGCircuit, NodeType, Wire};
 use qiskit_circuit::operations::ControlFlowView;
-use qiskit_circuit::operations::Operation;
-use qiskit_circuit::packed_instruction::PackedOperation;
+use qiskit_circuit::operations::{Operation, OperationRef};
+use qiskit_circuit::packed_instruction::{PackedInstruction, PackedOperation};
 use qiskit_circuit::{Qubit, VirtualQubit};
 
 /// The type of a node in the Sabre interactions graph.
@@ -36,12 +39,13 @@ pub enum InteractionKind {
     /// handled by `Synchronize`.  If it's on 2q, it'll be handled by `TwoQ`.  We need to store both
     /// the Sabre version and the DAG representation of the block, so we can reconstruct things
     /// later.  When control-flow ops are represented with native DAGs, we won't need to store the
-    /// temporary.
-    ControlFlow(Box<[(SabreDAG, DAGCircuit)]>),
+    /// temporary.  The blocks are shared by the plain and commutation-aware forms of the outer
+    /// [SabreDAG] (see [SabreDAG::commuting]), so each block is built only once.
+    ControlFlow(Arc<[(SabreDAG, DAGCircuit)]>),
 }
 impl InteractionKind {
     fn from_control_flow(cf: ControlFlowView<DAGCircuit>) -> Result<Self, SabreDAGError> {
-        let blocks: Box<[_]> = cf
+        let blocks: Arc<[_]> = cf
             .blocks()
             .into_iter()
             .map(|dag| Ok((SabreDAG::from_dag(dag)?, dag.clone())))
@@ -118,9 +122,129 @@ pub struct SabreDAG {
     /// search (unless they're already routable with the chosen layout or control-flow ops).  These
     /// are indices into the [dag] field.
     pub first_layer: Vec<NodeIndex>,
+    /// The same circuit with the order of commuting gates relaxed: per wire, consecutive gates that
+    /// commute on it form a group whose members may be routed in any order.  Built the first time
+    /// it is asked for (see [SabreDAG::commuting]), which routing only does when the heuristic
+    /// enables commutation-aware trials; `None` inside if that relaxes nothing.  Routing trials
+    /// whose seed has bits 61 to 57 all set (a thirty-second) route this form (and rebuild from
+    /// it).  The layout search routes the interaction-only form, which never builds it, so layout
+    /// search is unchanged.
+    commuting: OnceLock<Option<Box<SabreDAG>>>,
+}
+
+/// A two-qubit matrix in the little-endian basis of a [InteractionKind::TwoQ] node's qubits.
+type Mat4 = [[Complex64; 4]; 4];
+
+/// Absolute tolerance on the entries of a commutator for a node to count as commuting with a Pauli
+/// on one of its wires.  Exact products of standard gates give exact zeros; this only absorbs
+/// floating-point rounding of synthesized unitaries.
+const COMMUTE_TOL: f64 = 1e-12;
+
+/// Most nodes in one commutation group on a wire.  A full group is closed like a non-commuting
+/// one, so a gate overtakes at most `MAX_GROUP_MEMBERS - 1` earlier gates on each of its wires.
+/// This bounds how far one qubit can run ahead of the qubits it waits for, and how far the routed
+/// order can move from the written one.  Of the caps 2, 3 and 6 that were measured, 2 and 3 kept
+/// little of the benefit of the commutation-aware trials and 6 kept most of it.
+const MAX_GROUP_MEMBERS: usize = 6;
+
+/// Bit mask of the single-qubit Paulis (1: Z, 2: X, 4: Y) that `u` commutes with on the qubit of
+/// basis bit `bit`.  Two operations that share wires can be reordered if, on every shared wire,
+/// their masks intersect: in a basis diagonalizing one common Pauli per shared wire, both are
+/// block diagonal over the shared wires.
+fn pauli_mask(u: &Mat4, bit: usize) -> u8 {
+    let m = 1usize << bit;
+    let tol = COMMUTE_TOL * COMMUTE_TOL;
+    let (mut z, mut x, mut y) = (true, true, true);
+    for i in 0..4 {
+        for j in 0..4 {
+            let same = (i & m) == (j & m);
+            let v = u[i][j];
+            let w = u[i ^ m][j ^ m];
+            if !same && v.norm_sqr() > tol {
+                z = false;
+            }
+            if (v - w).norm_sqr() > tol {
+                x = false;
+            }
+            if (if same { v - w } else { v + w }).norm_sqr() > tol {
+                y = false;
+            }
+        }
+    }
+    u8::from(z) | (u8::from(x) << 1) | (u8::from(y) << 2)
+}
+
+/// As [pauli_mask] for a single-qubit matrix.
+fn pauli_mask_1q(g: &[[Complex64; 2]; 2]) -> u8 {
+    let tol = COMMUTE_TOL * COMMUTE_TOL;
+    let diag = (g[0][0] - g[1][1]).norm_sqr() <= tol;
+    u8::from(g[0][1].norm_sqr() <= tol && g[1][0].norm_sqr() <= tol)
+        | (u8::from(diag && (g[0][1] - g[1][0]).norm_sqr() <= tol) << 1)
+        | (u8::from(diag && (g[0][1] + g[1][0]).norm_sqr() <= tol) << 2)
+}
+
+fn matrix_1q(inst: &PackedInstruction) -> Option<[[Complex64; 2]; 2]> {
+    match inst.op.view() {
+        OperationRef::StandardGate(g) => g.matrix_as_static_1q(inst.params_view()),
+        OperationRef::Unitary(u) => u.matrix_as_static_1q(),
+        _ => None,
+    }
+}
+
+fn matrix_2q(inst: &PackedInstruction) -> Option<Mat4> {
+    match inst.op.view() {
+        OperationRef::StandardGate(g) => g.matrix_as_static_2q(inst.params_view()),
+        OperationRef::Unitary(u) => u.matrix_as_static_2q(),
+        _ => None,
+    }
+}
+
+/// `g` (on basis bit `bit`) times `u`.
+fn left_mul_1q(g: &[[Complex64; 2]; 2], bit: usize, u: &mut Mat4) {
+    let m = 1usize << bit;
+    for i in 0..4 {
+        if i & m != 0 {
+            continue;
+        }
+        let (lo, hi) = (u[i], u[i | m]);
+        u[i] = std::array::from_fn(|j| g[0][0] * lo[j] + g[0][1] * hi[j]);
+        u[i | m] = std::array::from_fn(|j| g[1][0] * lo[j] + g[1][1] * hi[j]);
+    }
+}
+
+/// `v` times `u`.
+fn left_mul_2q(v: &Mat4, u: &Mat4) -> Mat4 {
+    let mut out = [[Complex64::new(0., 0.); 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = (0..4).fold(Complex64::new(0., 0.), |acc, k| acc + v[i][k] * u[k][j]);
+        }
+    }
+    out
+}
+
+/// The matrix with its two basis bits exchanged (the same operation with its qubits listed in the
+/// other order).
+fn flip_bits(u: &Mat4) -> Mat4 {
+    // The permutation of basis states that exchanges the bits; it is its own inverse.
+    const P: [usize; 4] = [0, 2, 1, 3];
+    std::array::from_fn(|i| std::array::from_fn(|j| u[P[i]][P[j]]))
+}
+
+/// The commutation group currently open on a wire during the construction of a [SabreDAG].
+///
+/// The nodes on a wire are split into consecutive groups.  The members of a group pairwise
+/// commute on this wire (they all commute with a Pauli in `mask`), and every member depends on
+/// everything before the group on this wire through the single node `dep`.
+struct WireGroup {
+    dep: Option<NodeIndex>,
+    members: Vec<NodeIndex>,
+    mask: u8,
 }
 
 impl SabreDAG {
+    /// Build the Sabre representation of `dag`.  Its commutation-aware form is not built here; see
+    /// [SabreDAG::commuting].
     pub fn from_dag(dag: &DAGCircuit) -> Result<Self, SabreDAGError> {
         // The `NodeIndex` here is into `dag`.
         let mut initial = Vec::<NodeIndex>::new();
@@ -217,7 +341,307 @@ impl SabreDAG {
             initial,
             dag: sabre,
             first_layer,
+            commuting: OnceLock::new(),
         })
+    }
+
+    /// The commutation-aware form of this DAG, built from `dag` (the circuit this DAG was built
+    /// from) the first time it is asked for, or `None` if no two-qubit gate may move past another.
+    /// It shares this DAG's control-flow blocks; each block builds its own form on request.
+    ///
+    /// Building cannot fail in practice: it reads the same operations that [SabreDAG::from_dag]
+    /// already accepted.  If it did fail, the DAG is treated as having no commutation-aware form.
+    pub fn commuting(&self, dag: &DAGCircuit) -> Option<&SabreDAG> {
+        self.commuting
+            .get_or_init(|| {
+                let control_flow = self
+                    .dag
+                    .node_weights()
+                    .filter(|node| matches!(node.kind, InteractionKind::ControlFlow(_)))
+                    .map(|node| (node.indices[0], node.kind.clone()))
+                    .collect::<HashMap<_, _>>();
+                Self::commuting_from_dag(dag, &control_flow)
+                    .ok()
+                    .flatten()
+                    .map(Box::new)
+            })
+            .as_deref()
+    }
+
+    /// The commutation-aware form if [SabreDAG::commuting] has already built it.
+    pub fn built_commuting(&self) -> Option<&SabreDAG> {
+        self.commuting.get().and_then(|form| form.as_deref())
+    }
+
+    /// The commutation-aware form of [SabreDAG::from_dag], or `None` if no two-qubit gate of `dag`
+    /// may move past another one (then it would equal the plain form).  `control_flow` holds the
+    /// kinds of the control-flow nodes of `dag` that the plain form built, by their `NodeIndex` in
+    /// `dag`; their blocks carry their own commutation-aware forms.
+    fn commuting_from_dag(
+        dag: &DAGCircuit,
+        control_flow: &HashMap<NodeIndex, InteractionKind>,
+    ) -> Result<Option<Self>, SabreDAGError> {
+        // The `NodeIndex` here is into `dag`.
+        let mut initial = Vec::<NodeIndex>::new();
+        let mut sabre: DiGraph<SabreNode, ()> = DiGraph::new();
+        let mut commutes = false;
+        // The `NodeIndex`es in here are into `sabre`.
+        let mut groups: HashMap<Wire, WireGroup> = HashMap::with_capacity(dag.width());
+        // The accumulated matrix of each `TwoQ` node that is still a member of an open group, with
+        // the number of open groups it is a member of.
+        let mut mats: HashMap<NodeIndex, (Option<Mat4>, u8)> = HashMap::new();
+        let mut wires: Vec<Wire> = Vec::with_capacity(4);
+        let mut deps: Vec<NodeIndex> = Vec::with_capacity(4);
+
+        // Close the group on `wire` before `node`, making `node` depend on all of it, and open a
+        // new group with `node` as its only member.
+        let close = |sabre: &mut DiGraph<SabreNode, ()>,
+                     mats: &mut HashMap<NodeIndex, (Option<Mat4>, u8)>,
+                     group: &mut WireGroup,
+                     node: NodeIndex,
+                     mask: u8,
+                     deps: &mut Vec<NodeIndex>| {
+            for member in &group.members {
+                if let Some(entry) = mats.get_mut(member) {
+                    entry.1 -= 1;
+                    if entry.1 == 0 {
+                        mats.remove(member);
+                    }
+                }
+            }
+            let dep = match group.members.as_slice() {
+                [] => None,
+                [single] => Some(*single),
+                members => {
+                    let hub = sabre.add_node(SabreNode {
+                        indices: vec![],
+                        kind: InteractionKind::Synchronize,
+                    });
+                    for member in members {
+                        sabre.add_edge(*member, hub, ());
+                    }
+                    Some(hub)
+                }
+            };
+            if let Some(dep) = dep
+                && !deps.contains(&dep)
+            {
+                deps.push(dep);
+            }
+            group.dep = dep;
+            group.members.clear();
+            group.members.push(node);
+            group.mask = mask;
+        };
+
+        for dag_node in dag.topological_op_nodes(false) {
+            let NodeType::Operation(inst) = &dag[dag_node] else {
+                panic!("op nodes should always be of type `Operation`");
+            };
+            let kind = match control_flow.get(&dag_node) {
+                Some(kind) => kind.clone(),
+                None => InteractionKind::from_op(&inst.op, dag.get_qargs(inst.qubits))?,
+            };
+            wires.clear();
+            wires.extend(
+                dag.dag()
+                    .edges_directed(dag_node, Direction::Incoming)
+                    .map(|edge| *edge.weight()),
+            );
+            let only_qubits = wires.iter().all(|w| matches!(w, Wire::Qubit(_)));
+            match kind {
+                InteractionKind::TwoQ(qubits) => {
+                    let mat = if only_qubits { matrix_2q(inst) } else { None };
+                    let masks = mat
+                        .as_ref()
+                        .map_or([0, 0], |u| [pauli_mask(u, 0), pauli_mask(u, 1)]);
+                    let wq = qubits.map(|q| Wire::Qubit(Qubit(q.index() as u32)));
+                    // Contract into the last node on both wires if that is a run on the same pair
+                    // and this gate may move up to it on each wire.
+                    let last = |w: &Wire| groups.get(w).and_then(|g| g.members.last().copied());
+                    if only_qubits
+                        && let (Some(prev), Some(other)) = (last(&wq[0]), last(&wq[1]))
+                        && prev == other
+                        && let InteractionKind::TwoQ(prev_qubits) = sabre[prev].kind
+                        && (0..2).all(|k| {
+                            let g = &groups[&wq[k]];
+                            g.members.len() == 1 || g.mask & masks[k] != 0
+                        })
+                    {
+                        let node = &mut sabre[prev];
+                        node.indices.push(dag_node);
+                        let flipped = prev_qubits[0] != qubits[0];
+                        let entry = mats
+                            .get_mut(&prev)
+                            .expect("open members have a matrix entry");
+                        entry.0 = match (entry.0.as_ref(), mat.as_ref()) {
+                            (Some(u), Some(v)) => {
+                                Some(left_mul_2q(&if flipped { flip_bits(v) } else { *v }, u))
+                            }
+                            _ => None,
+                        };
+                        for k in 0..2 {
+                            let own = if flipped { 1 - k } else { k };
+                            let g = groups.get_mut(&wq[k]).expect("checked above");
+                            g.mask = if g.members.len() == 1 {
+                                entry.0.as_ref().map_or(0, |u| pauli_mask(u, own))
+                            } else {
+                                g.mask & masks[k]
+                            };
+                        }
+                        continue;
+                    }
+                    let node = sabre.add_node(SabreNode::new(dag_node, kind));
+                    deps.clear();
+                    let mut open = 0u8;
+                    for w in &wires {
+                        let k = wq.iter().position(|q| q == w);
+                        let mask = k.map_or(0, |k| masks[k]);
+                        let group = groups.entry(*w).or_insert(WireGroup {
+                            dep: None,
+                            members: vec![],
+                            mask: 0,
+                        });
+                        if !group.members.is_empty()
+                            && group.members.len() < MAX_GROUP_MEMBERS
+                            && group.mask & mask != 0
+                        {
+                            if let Some(dep) = group.dep
+                                && !deps.contains(&dep)
+                            {
+                                deps.push(dep);
+                            }
+                            group.members.push(node);
+                            group.mask &= mask;
+                            commutes = true;
+                        } else {
+                            close(&mut sabre, &mut mats, group, node, mask, &mut deps);
+                        }
+                        open += 1;
+                    }
+                    for dep in &deps {
+                        sabre.add_edge(*dep, node, ());
+                    }
+                    mats.insert(node, (mat, open));
+                }
+                InteractionKind::Synchronize
+                    if !inst.op.directive() && only_qubits && wires.len() == 1 =>
+                {
+                    // A single-qubit gate.
+                    let w = wires[0];
+                    let Some(group) = groups.get_mut(&w).filter(|g| !g.members.is_empty()) else {
+                        initial.push(dag_node);
+                        continue;
+                    };
+                    let g = matrix_1q(inst);
+                    let gmask = g.as_ref().map_or(0, pauli_mask_1q);
+                    if group.members.len() == 1 || group.mask & gmask != 0 {
+                        // It moves up to the last member, so it is routed with it.
+                        let prev = *group.members.last().expect("checked non-empty");
+                        sabre[prev].indices.push(dag_node);
+                        if let InteractionKind::TwoQ(prev_qubits) = sabre[prev].kind {
+                            let bit =
+                                usize::from(Wire::Qubit(Qubit(prev_qubits[0].index() as u32)) != w);
+                            let entry = mats
+                                .get_mut(&prev)
+                                .expect("open members have a matrix entry");
+                            entry.0 = match (entry.0.as_mut(), g.as_ref()) {
+                                (Some(u), Some(g)) => {
+                                    left_mul_1q(g, bit, u);
+                                    Some(*u)
+                                }
+                                _ => None,
+                            };
+                            group.mask = if group.members.len() == 1 {
+                                entry.0.as_ref().map_or(0, |u| pauli_mask(u, bit))
+                            } else {
+                                group.mask & gmask
+                            };
+                        }
+                    } else {
+                        let node =
+                            sabre.add_node(SabreNode::new(dag_node, InteractionKind::Synchronize));
+                        for member in &group.members {
+                            if let Some(entry) = mats.get_mut(member) {
+                                entry.1 -= 1;
+                                if entry.1 == 0 {
+                                    mats.remove(member);
+                                }
+                            }
+                            sabre.add_edge(*member, node, ());
+                        }
+                        group.dep = None;
+                        group.members.clear();
+                        group.members.push(node);
+                        group.mask = 0;
+                    }
+                }
+                kind => {
+                    // Anything else commutes with nothing.  If its wires end in the same single
+                    // node, it folds into that node as in a plain DAG.
+                    let mut single: Option<NodeIndex> = None;
+                    let mut foldable = !wires.is_empty();
+                    for w in &wires {
+                        match groups.get(w).map(|g| g.members.as_slice()) {
+                            Some([member]) if single.is_none_or(|s| s == *member) => {
+                                single = Some(*member)
+                            }
+                            _ => foldable = false,
+                        }
+                    }
+                    let all_empty = wires
+                        .iter()
+                        .all(|w| groups.get(w).is_none_or(|g| g.members.is_empty()));
+                    if let (true, Some(prev), InteractionKind::Synchronize) =
+                        (foldable, single, &kind)
+                    {
+                        sabre[prev].indices.push(dag_node);
+                        if let Some(entry) = mats.get_mut(&prev) {
+                            entry.0 = None;
+                        }
+                        for w in &wires {
+                            groups.get_mut(w).expect("checked above").mask = 0;
+                        }
+                        continue;
+                    }
+                    if all_empty && matches!(kind, InteractionKind::Synchronize) {
+                        initial.push(dag_node);
+                        continue;
+                    }
+                    let node = sabre.add_node(SabreNode::new(dag_node, kind));
+                    deps.clear();
+                    for w in &wires {
+                        let group = groups.entry(*w).or_insert(WireGroup {
+                            dep: None,
+                            members: vec![],
+                            mask: 0,
+                        });
+                        close(&mut sabre, &mut mats, group, node, 0, &mut deps);
+                    }
+                    for dep in &deps {
+                        sabre.add_edge(*dep, node, ());
+                    }
+                }
+            }
+        }
+        let first_layer = sabre
+            .node_indices()
+            .filter(|n| {
+                sabre
+                    .neighbors_directed(*n, Direction::Incoming)
+                    .next()
+                    .is_none()
+            })
+            .collect();
+        if !commutes {
+            return Ok(None);
+        }
+        Ok(Some(SabreDAG {
+            initial,
+            dag: sabre,
+            first_layer,
+            commuting: OnceLock::new(),
+        }))
     }
 
     /// Reduce the [SabreDAG] down to only consider the interaction structure.
@@ -250,13 +674,20 @@ impl SabreDAG {
             initial: vec![],
             dag,
             first_layer: self.first_layer.clone(),
+            commuting: OnceLock::new(),
         }
     }
 
     pub fn reverse_dag(&self) -> Self {
-        let mut out_dag = self.clone();
-        out_dag.dag.reverse();
-        out_dag.first_layer = out_dag.dag.externals(Direction::Incoming).collect();
-        out_dag
+        let mut dag = self.dag.clone();
+        dag.reverse();
+        SabreDAG {
+            initial: self.initial.clone(),
+            first_layer: dag.externals(Direction::Incoming).collect(),
+            dag,
+            // Only the layout search reverses a Sabre DAG, and it reverses the interaction-only
+            // form (see [SabreDAG::only_interactions]), which never builds a commutation-aware form.
+            commuting: OnceLock::new(),
+        }
     }
 }

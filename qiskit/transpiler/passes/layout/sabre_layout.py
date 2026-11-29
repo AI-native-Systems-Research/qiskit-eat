@@ -109,6 +109,8 @@ class SabreLayout(TransformationPass):
         swap_trials=None,
         layout_trials=None,
         skip_routing=False,
+        *,
+        commuting_trials=False,
     ):
         """SabreLayout initializer.
 
@@ -147,10 +149,29 @@ class SabreLayout(TransformationPass):
                 will be set in the property set. This is a tradeoff to run custom
                 routing with multiple layout trials, as using this option will cause
                 SabreLayout to run the routing stage internally but not use that result.
+            commuting_trials (bool): If ``True``, enable commutation-aware routing trials in
+                the routing this pass runs. In one in 32 of the routing trials, Sabre may then
+                route the members of a group of mutually commuting gates in any order, instead
+                of only in the order they are written. A group is a run of consecutive gates on
+                one qubit that all commute on that qubit, with at most 6 gates per qubit. Only
+                standard gates with numeric parameters and unitary gates are checked for
+                commutation; any other operation, such as a gate with unbound parameters, is
+                never reordered. Gates are only reordered, never rewritten, and a circuit that
+                needs no swap keeps its order. The forward-backward layout search itself does
+                not use these trials, but the routing that follows each layout trial does, and
+                the layout trial whose routing needs the fewest swaps is selected as usual, so
+                the chosen layout can differ. With ``skip_routing=True``, that choice of layout
+                is the only effect of the option. Which trials are commutation-aware depends on
+                their random seeds, so with fewer than about 32 routing trials in total
+                (``layout_trials`` times ``swap_trials``), often none of them is. This is off
+                by default. This option is mutually exclusive with the ``routing_pass``
+                argument (set the option on the routing pass instead) and an error will be
+                raised if both are used.
 
         Raises:
             TranspilerError: If both ``routing_pass`` and ``swap_trials`` or
-            both ``routing_pass`` and ``layout_trials`` are specified
+            both ``routing_pass`` and ``layout_trials`` or both ``routing_pass`` and
+            ``commuting_trials`` are specified
         """
         super().__init__()
         if isinstance(coupling_map, Target) and not isinstance(coupling_map, _FakeTarget):
@@ -174,12 +195,17 @@ class SabreLayout(TransformationPass):
             raise TranspilerError(
                 "The 'routing_pass' argument cannot be set alongside 'swap_trials' or 'layout_trials'."
             )
+        if routing_pass is not None and commuting_trials:
+            raise TranspilerError(
+                "The 'routing_pass' argument cannot be set alongside 'commuting_trials'."
+            )
         self.routing_pass = routing_pass
         self.seed = seed
         self.max_iterations = max_iterations
         self.swap_trials = default_num_processes() if swap_trials is None else swap_trials
         self.layout_trials = default_num_processes() if layout_trials is None else layout_trials
         self.skip_routing = skip_routing
+        self.commuting_trials = commuting_trials
 
     @property
     def coupling_map(self):
@@ -270,6 +296,7 @@ class SabreLayout(TransformationPass):
             .with_basic(1.0, SetScaling.Constant)
             .with_lookahead([0.5 / self.target.num_qubits], SetScaling.Constant)
             .with_decay(0.001, 5)
+            .with_commuting_trials(self.commuting_trials)
         )
         sabre_start = time.perf_counter()
         # If `skip_routing`, then `out_dag` and `final` are meaningless but well-typed.

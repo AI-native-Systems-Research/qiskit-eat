@@ -28,6 +28,7 @@ from qiskit.circuit.random import random_circuit
 from qiskit.compiler.transpiler import transpile
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.providers.fake_provider import GenericBackendV2
+from qiskit.quantum_info import Operator
 from qiskit.transpiler.passes import SabreSwap, CheckMap
 from qiskit.transpiler.passes.routing.sabre_swap import Heuristic, SetScaling
 from qiskit.transpiler import CouplingMap, Layout, PassManager, Target, TranspilerError
@@ -98,6 +99,47 @@ def looping_circuit(uphill_swaps=1, additional_local_minimum_gates=0):
     for pair in outer_pairs + inner_heuristic_peak:
         qc.cx(*pair)
     return qc
+
+
+def commuting_fan_circuit():
+    """A circuit whose written order needs more swaps on a line than another order of its commuting
+    gates.
+
+    The three ZZ rotations all commute, so they may be routed nearest first.  The final XX rotation
+    commutes with none of them on qubit 0, so it must come last.
+    """
+    qc = QuantumCircuit(4)
+    qc.rzz(0.1, 0, 3)
+    qc.rzz(0.2, 0, 2)
+    qc.rzz(0.3, 0, 1)
+    qc.rxx(0.4, 0, 3)
+    return qc
+
+
+def undo_routing(routed):
+    """Remove the swaps from a circuit that was routed from the trivial layout, and put every other
+    instruction back on the virtual qubits it acts on."""
+    virtual = list(range(routed.num_qubits))
+    out = QuantumCircuit(routed.num_qubits)
+    for instruction in routed.data:
+        physical = [routed.find_bit(qubit).index for qubit in instruction.qubits]
+        if instruction.operation.name == "swap":
+            a, b = physical
+            virtual[a], virtual[b] = virtual[b], virtual[a]
+        else:
+            out.append(instruction.operation, [virtual[p] for p in physical])
+    return out
+
+
+def order_on_qubits(circuit):
+    """The sequence of instructions on each qubit of ``circuit``."""
+    order = [[] for _ in circuit.qubits]
+    for instruction in circuit.data:
+        operation = instruction.operation
+        qubits = tuple(circuit.find_bit(qubit).index for qubit in instruction.qubits)
+        for qubit in qubits:
+            order[qubit].append((operation.name, tuple(operation.params), qubits))
+    return order
 
 
 @ddt.ddt
@@ -238,6 +280,153 @@ class TestSabreSwap(QiskitTestCase):
         new_qc = passmanager.run(qc)
 
         self.assertEqual(new_qc, qc)
+
+    def test_trivial_commuting_unchanged_for_any_seed(self):
+        """Test that an already mapped circuit with commuting gates is unchanged for every seed.
+
+        Some routing trials may route a group of commuting gates in any order.  If the circuit needs
+        no swap at all, it must still come back in its original order."""
+        coupling = CouplingMap.from_ring(5)
+        target = Target(num_qubits=5)
+        target.add_instruction(SwapGate(), dict.fromkeys(coupling.get_edges()))
+
+        qc = QuantumCircuit(5)
+        qc.cx(0, 1)
+        qc.cx(2, 3)
+        qc.h(0)
+        qc.cx(1, 2)
+        qc.cx(1, 0)
+        qc.cx(4, 3)
+        qc.cx(0, 4)
+        for _ in range(3):
+            for a in range(5):
+                qc.cz(a, (a + 1) % 5)
+            qc.rx(0.1, range(5))
+
+        for seed in range(64):
+            with self.subTest(seed=seed):
+                routing = SabreSwap(target, seed=seed, trials=8, commuting_trials=True)
+                new_qc = PassManager(routing).run(qc)
+                self.assertEqual(new_qc, qc)
+
+    def test_trivial_commuting_in_control_flow_same_for_any_seed(self):
+        """Test that an already mapped control-flow block with commuting gates is routed the same
+        way for every seed, so no trial reorders its commuting gates."""
+        coupling = CouplingMap.from_ring(5)
+
+        qc = QuantumCircuit(5, 1)
+        qc.h(0)
+        qc.measure(0, 0)
+        with qc.if_test((qc.clbits[0], True)):
+            for _ in range(3):
+                for a in range(5):
+                    qc.cz(a, (a + 1) % 5)
+                qc.rx(0.1, range(5))
+
+        expected = PassManager(SabreSwap(coupling, seed=0, trials=1)).run(qc)
+        for seed in range(64):
+            with self.subTest(seed=seed):
+                routing = SabreSwap(coupling, seed=seed, trials=8, commuting_trials=True)
+                new_qc = PassManager(routing).run(qc)
+                self.assertEqual(new_qc, expected)
+
+    def test_commuting_trials_off_by_default(self):
+        """Test that the commutation-aware routing trials are off unless they are requested."""
+        self.assertEqual(Heuristic(), Heuristic(commuting_trials=False))
+        self.assertIn("commuting_trials=False", repr(Heuristic()))
+        enabled = Heuristic().with_commuting_trials()
+        self.assertEqual(enabled, Heuristic(commuting_trials=True))
+        self.assertNotEqual(enabled, Heuristic())
+        self.assertIn("commuting_trials=True", repr(enabled))
+        self.assertEqual(enabled.with_commuting_trials(False), Heuristic())
+        self.assertEqual(pickle.loads(pickle.dumps(enabled)), enabled)
+
+        coupling = CouplingMap.from_line(4)
+        self.assertFalse(SabreSwap(coupling).commuting_trials)
+        sabre_swap = SabreSwap(coupling, commuting_trials=True)
+        self.assertTrue(pickle.loads(pickle.dumps(sabre_swap)).commuting_trials)
+
+    def test_commuting_trials_default_keeps_written_order(self):
+        """Test that without ``commuting_trials``, routing keeps the written order of the gates on
+        every qubit for every seed, even where another order of commuting gates needs fewer
+        swaps."""
+        qc = commuting_fan_circuit()
+        coupling = CouplingMap.from_line(4)
+        expected = order_on_qubits(qc)
+        for seed in range(64):
+            with self.subTest(seed=seed):
+                routed = PassManager(SabreSwap(coupling, seed=seed, trials=1)).run(qc)
+                explicit_pass = SabreSwap(coupling, seed=seed, trials=1, commuting_trials=False)
+                explicit = PassManager(explicit_pass).run(qc)
+                self.assertEqual(routed, explicit)
+                self.assertEqual(order_on_qubits(undo_routing(routed)), expected)
+
+    def test_commuting_trials_can_reorder_commuting_gates(self):
+        """Test that with ``commuting_trials``, routing may take commuting gates in another order
+        where that needs fewer swaps, and that the routed circuit stays equivalent."""
+        qc = commuting_fan_circuit()
+        coupling = CouplingMap.from_line(4)
+        edges = set(coupling.get_edges())
+
+        def route(commuting_trials):
+            # Which trials are commutation-aware depends on their seeds, one in 32 of them on
+            # average, and such a trial finds the best order of this circuit about half the time.
+            # With this many trials, the chance that none does is about 1e-7.
+            routing = SabreSwap(coupling, seed=2025, trials=1024, commuting_trials=commuting_trials)
+            return PassManager(routing).run(qc)
+
+        plain = route(False)
+        commuting = route(True)
+        # In the written order, the first ZZ rotation needs 2 swaps, and without another one, the
+        # next three gates would need qubit 0 next to qubits 1, 2 and 3 at once, which a line does
+        # not allow.  Routing the ZZ rotations nearest first needs only 2 swaps in all.
+        self.assertGreaterEqual(plain.count_ops().get("swap", 0), 3)
+        self.assertEqual(commuting.count_ops().get("swap", 0), 2)
+        self.assertEqual(order_on_qubits(undo_routing(plain)), order_on_qubits(qc))
+        self.assertNotEqual(order_on_qubits(undo_routing(commuting))[0], order_on_qubits(qc)[0])
+        for routed in (plain, commuting):
+            couplings = {
+                tuple(routed.find_bit(bit).index for bit in instruction.qubits)
+                for instruction in routed.data
+                if len(instruction.qubits) == 2
+            }
+            self.assertEqual(couplings - edges, set())
+            unrouted = undo_routing(routed)
+            self.assertEqual(unrouted.count_ops(), qc.count_ops())
+            self.assertTrue(Operator(unrouted).equiv(Operator(qc)))
+
+    def test_commuting_trials_with_two_lookahead_layers(self):
+        """Test that commutation-aware trials route correctly with two lookahead layers.
+
+        In a commutation-aware trial of this circuit, the first ZZ rotation is deferred behind the
+        second, closer one, and it takes the first lookahead layer on qubit 3 just before the XX
+        rotation that follows it becomes ready there."""
+        qc = QuantumCircuit(4)
+        qc.rzz(0.1, 0, 3)
+        qc.rzz(0.2, 0, 2)
+        qc.rxx(0.3, 3, 1)
+        coupling = CouplingMap.from_line(4)
+        edges = set(coupling.get_edges())
+        heuristic = (
+            Heuristic(attempt_limit=40)
+            .with_basic(1.0, SetScaling.Constant)
+            .with_lookahead([0.5, 0.25], SetScaling.Constant)
+            .with_commuting_trials()
+        )
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                # Enough trials that some are commutation-aware.
+                routing = SabreSwap(coupling, heuristic, seed=seed, trials=256)
+                routed = PassManager(routing).run(qc)
+                couplings = {
+                    tuple(routed.find_bit(bit).index for bit in instruction.qubits)
+                    for instruction in routed.data
+                    if len(instruction.qubits) == 2
+                }
+                self.assertEqual(couplings - edges, set())
+                unrouted = undo_routing(routed)
+                self.assertEqual(unrouted.count_ops(), qc.count_ops())
+                self.assertTrue(Operator(unrouted).equiv(Operator(qc)))
 
     def test_lookahead_mode(self):
         """Test lookahead mode's lookahead finds single SWAP gate.

@@ -26,6 +26,7 @@ from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.converters import circuit_to_dag
 from qiskit.compiler.transpiler import transpile
 from qiskit.providers.fake_provider import GenericBackendV2
+from qiskit.quantum_info import Operator
 from qiskit.transpiler.passes.layout.sabre_pre_layout import SabrePreLayout
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from test import QiskitTestCase, slow_test
@@ -331,6 +332,33 @@ barrier q18585[5],q18585[2],q18585[8],q18585[3],q18585[6];
         partial = Layout(dict(zip(qc.qubits, [1, 5])))
         with self.assertRaisesRegex(TranspilerError, "out-of-range physical qubits"):
             pass_(qc, property_set={"sabre_starting_layouts": [partial]})
+
+    def test_commuting_trials(self):
+        """Test that the ``commuting_trials`` option is off by default, that the laid-out and routed
+        circuit stays equivalent with it, and that it cannot be combined with a routing pass."""
+        # The three ZZ rotations commute, so they may be routed in any order.
+        qc = QuantumCircuit(4)
+        qc.rzz(0.1, 0, 3)
+        qc.rzz(0.2, 0, 2)
+        qc.rzz(0.3, 0, 1)
+        qc.rxx(0.4, 0, 3)
+        coupling = CouplingMap.from_line(4)
+        self.assertFalse(SabreLayout(coupling, seed=0).commuting_trials)
+
+        pass_ = SabreLayout(
+            coupling, seed=0, swap_trials=32, layout_trials=2, commuting_trials=True
+        )
+        self.assertTrue(pass_.commuting_trials)
+        out = pass_(qc)
+        self.assertTrue(Operator.from_circuit(out).equiv(Operator(qc)))
+        edges = set(coupling.get_edges())
+        for instruction in out.data:
+            if len(instruction.qubits) == 2:
+                qubits = tuple(out.find_bit(bit).index for bit in instruction.qubits)
+                self.assertIn(qubits, edges)
+
+        with self.assertRaisesRegex(TranspilerError, "commuting_trials"):
+            SabreLayout(coupling, routing_pass=BasicSwap(coupling), commuting_trials=True)
 
     @slow_test
     def test_release_valve_routes_multiple(self):
