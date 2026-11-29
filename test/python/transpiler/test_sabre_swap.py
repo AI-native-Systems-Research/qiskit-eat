@@ -239,6 +239,53 @@ class TestSabreSwap(QiskitTestCase):
 
         self.assertEqual(new_qc, qc)
 
+    def test_trivial_commuting_unchanged_for_any_seed(self):
+        """Test that an already mapped circuit with commuting gates is unchanged for every seed.
+
+        Some routing trials may route a group of commuting gates in any order.  If the circuit needs
+        no swap at all, it must still come back in its original order."""
+        coupling = CouplingMap.from_ring(5)
+        target = Target(num_qubits=5)
+        target.add_instruction(SwapGate(), dict.fromkeys(coupling.get_edges()))
+
+        qc = QuantumCircuit(5)
+        qc.cx(0, 1)
+        qc.cx(2, 3)
+        qc.h(0)
+        qc.cx(1, 2)
+        qc.cx(1, 0)
+        qc.cx(4, 3)
+        qc.cx(0, 4)
+        for _ in range(3):
+            for a in range(5):
+                qc.cz(a, (a + 1) % 5)
+            qc.rx(0.1, range(5))
+
+        for seed in range(64):
+            with self.subTest(seed=seed):
+                new_qc = PassManager(SabreSwap(target, seed=seed, trials=8)).run(qc)
+                self.assertEqual(new_qc, qc)
+
+    def test_trivial_commuting_in_control_flow_same_for_any_seed(self):
+        """Test that an already mapped control-flow block with commuting gates is routed the same
+        way for every seed, so no trial reorders its commuting gates."""
+        coupling = CouplingMap.from_ring(5)
+
+        qc = QuantumCircuit(5, 1)
+        qc.h(0)
+        qc.measure(0, 0)
+        with qc.if_test((qc.clbits[0], True)):
+            for _ in range(3):
+                for a in range(5):
+                    qc.cz(a, (a + 1) % 5)
+                qc.rx(0.1, range(5))
+
+        expected = PassManager(SabreSwap(coupling, seed=0, trials=1)).run(qc)
+        for seed in range(64):
+            with self.subTest(seed=seed):
+                new_qc = PassManager(SabreSwap(coupling, seed=seed, trials=8)).run(qc)
+                self.assertEqual(new_qc, expected)
+
     def test_lookahead_mode(self):
         """Test lookahead mode's lookahead finds single SWAP gate.
                   ┌───┐
