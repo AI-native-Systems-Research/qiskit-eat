@@ -1,0 +1,20 @@
+---
+features_transpiler:
+  - |
+    Added the optional :class:`~qiskit.transpiler.passes.OptimizePauliLadders`
+    pass. It shares parity computations between numeric Pauli rotations and
+    supports selected one-step Lie–Trotter evolutions. To enable it before
+    decomposition, append the pass to the ``pre_init`` stage of a preset pass
+    manager. Preset pass managers do not enable it by default.
+
+    .. code-block:: python
+
+        from qiskit.transpiler import PassManager, generate_preset_pass_manager
+        from qiskit.transpiler.passes import OptimizePauliLadders
+
+        pm = generate_preset_pass_manager(
+            optimization_level=2, basis_gates=["cx", "rz", "sx", "x"]
+        )
+        if pm.pre_init is None:
+            pm.pre_init = PassManager()
+        pm.pre_init.append(OptimizePauliLadders())

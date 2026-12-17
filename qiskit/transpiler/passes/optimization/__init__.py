@@ -22,6 +22,7 @@ from .commutative_cancellation import CommutativeCancellation
 from .commutative_optimization import CommutativeOptimization
 from .commutative_inverse_cancellation import CommutativeInverseCancellation
 from .optimize_1q_commutation import Optimize1qGatesSimpleCommutation
+from .optimize_pauli_ladders import OptimizePauliLadders
 from .optimize_swap_before_measure import OptimizeSwapBeforeMeasure
 from .remove_reset_in_zero_state import RemoveResetInZeroState
 from .remove_final_reset import RemoveFinalReset
@@ -72,6 +73,7 @@ __all__ = [
     "OptimizeAnnotated",
     "OptimizeCliffordT",
     "OptimizeCliffords",
+    "OptimizePauliLadders",
     "OptimizeSwapBeforeMeasure",
     "RemoveDiagonalGatesBeforeMeasure",
     "RemoveFinalReset",
